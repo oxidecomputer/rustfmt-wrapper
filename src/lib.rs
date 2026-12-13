@@ -249,7 +249,12 @@ struct Foo {
     #[test]
     fn test_no_toolchain() {
         let code = quote! { struct Foo { bar: String } };
-        let result = rustfmt_toolchain("no-such-toolchain", Config::default(), code);
-        assert!(matches!(result, Err(Error::NoToolchain(_))));
+        // A dated nightly that never existed. If rustup tried to install it, the
+        // error would be that no release exists.
+        let result = rustfmt_toolchain("nightly-1999-01-01", Config::default(), code);
+        match result {
+            Err(Error::NoToolchain(msg)) => assert!(msg.contains("is not installed"), "{msg}"),
+            _ => panic!("unexpected result {result:?}"),
+        }
     }
 }
