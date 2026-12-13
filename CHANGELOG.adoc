@@ -15,7 +15,9 @@
 
 https://github.com/oxidecomputer/rustfmt-wrapper/compare/v0.2.1\...HEAD[Full list of commits]
 
-* Added `rustfmt_toolchain()` to use the `rustfmt` from a specific toolchain
+* Added `rustfmt_toolchain()` to use a specific toolchain (#127)
+* Updated `rustfmt` options from upstream (#110)
+* Configs with unstable options use an installed nightly (#111)
 
 == 0.2.1 (released 2023-10-23)
 
