@@ -18,6 +18,7 @@ use thiserror::Error;
 pub mod config;
 
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// Command `rustfmt` could not be found
     #[error("rustfmt is not installed")]
@@ -34,6 +35,9 @@ pub enum Error {
     /// Error from reading stdin of rustfmt
     #[error(transparent)]
     Conversion(#[from] std::string::FromUtf8Error),
+    /// Command `rustup` could not find `rustfmt` for the given toolchain.
+    #[error("rustfmt not found for toolchain: {0}")]
+    NoToolchain(String),
 }
 
 enum ToolchainFilter {
@@ -43,9 +47,9 @@ enum ToolchainFilter {
 
 /// Use the `rustfmt` command to format the input.
 pub fn rustfmt<T: ToString>(input: T) -> Result<String, Error> {
-    // The only rustfmt default we override is edition = 2018 (vs 2015)
+    // The only rustfmt default we override is edition = 2021 (vs 2015)
     let config = config::Config {
-        edition: Some(config::Edition::Edition2018),
+        edition: Some(config::Edition::Edition2021),
         ..Default::default()
     };
     rustfmt_config(config, input)
@@ -54,12 +58,50 @@ pub fn rustfmt<T: ToString>(input: T) -> Result<String, Error> {
 /// Use the `rustfmt` command to format the input with the given [`Config`].
 ///
 /// [`Config`]: config::Config
-pub fn rustfmt_config<T: ToString>(mut config: config::Config, input: T) -> Result<String, Error> {
+pub fn rustfmt_config<T: ToString>(config: config::Config, input: T) -> Result<String, Error> {
+    let rustfmt = if config.unstable() {
+        which_rustfmt(ToolchainFilter::Nightly).ok_or(Error::Unstable(config.list_unstable()))?
+    } else {
+        which_rustfmt(ToolchainFilter::Any).ok_or(Error::NoRustfmt)?
+    };
+    format_with(rustfmt, config, input)
+}
+
+/// Use the `rustfmt` from the given `rustup` toolchain to format the input
+/// with the given [`Config`].
+///
+/// The toolchain is any name `rustup` accepts, such as `nightly-2026-11-01`,
+/// and must already be installed. This ignores the `RUSTFMT` environment
+/// variable.
+///
+/// [`Config`]: config::Config
+pub fn rustfmt_toolchain<T: ToString>(
+    toolchain: &str,
+    config: config::Config,
+    input: T,
+) -> Result<String, Error> {
+    let output = Command::new("rustup")
+        .args(["which", "--toolchain", toolchain, "rustfmt"])
+        .env("RUSTUP_AUTO_INSTALL", "0")
+        .output()?;
+    if !output.status.success() {
+        let err_str = String::from_utf8(output.stderr)?;
+        return Err(Error::NoToolchain(err_str.trim().to_string()));
+    }
+    let rustfmt = PathBuf::from(String::from_utf8(output.stdout)?.trim());
+    format_with(rustfmt, config, input)
+}
+
+fn format_with<T: ToString>(
+    rustfmt: PathBuf,
+    mut config: config::Config,
+    input: T,
+) -> Result<String, Error> {
     let input = input.to_string();
 
     // rustfmt's default edition is 2015; our default is 2021.
     if config.edition.is_none() {
-        config.edition = Some(config::Edition::Edition2018);
+        config.edition = Some(config::Edition::Edition2021);
     }
 
     let mut builder = tempfile::Builder::new();
@@ -71,12 +113,6 @@ pub fn rustfmt_config<T: ToString>(mut config: config::Config, input: T) -> Resu
         rustfmt_config_path,
         toml::to_string_pretty(&config).unwrap(),
     )?;
-
-    let rustfmt = if config.unstable() {
-        which_rustfmt(ToolchainFilter::Nightly).ok_or(Error::Unstable(config.list_unstable()))?
-    } else {
-        which_rustfmt(ToolchainFilter::Any).ok_or(Error::NoRustfmt)?
-    };
 
     let mut args = vec![format!("--config-path={}", outdir.path().to_str().unwrap())];
     if config.unstable() {
@@ -129,7 +165,7 @@ fn which_rustfmt(toolchain: ToolchainFilter) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use crate::{config::Config, rustfmt, rustfmt_config};
+    use crate::{config::Config, rustfmt, rustfmt_config, rustfmt_toolchain, Error};
     use newline_converter::dos2unix;
     use quote::quote;
 
@@ -192,5 +228,33 @@ struct Foo {
         .await?;
 }\n"
         );
+    }
+
+    #[test]
+    fn test_toolchain() {
+        // Use the toolchain running this test, which rustup sets for the
+        // processes cargo runs.
+        let toolchain = std::env::var("RUSTUP_TOOLCHAIN").unwrap_or("stable".to_string());
+        let code = quote! { struct Foo { bar: String } };
+        assert_eq!(
+            dos2unix(
+                rustfmt_toolchain(&toolchain, Config::default(), code)
+                    .unwrap()
+                    .as_str()
+            ),
+            "struct Foo {\n    bar: String,\n}\n"
+        );
+    }
+
+    #[test]
+    fn test_no_toolchain() {
+        let code = quote! { struct Foo { bar: String } };
+        // A dated nightly that never existed. If rustup tried to install it, the
+        // error would be that no release exists.
+        let result = rustfmt_toolchain("nightly-1999-01-01", Config::default(), code);
+        match result {
+            Err(Error::NoToolchain(msg)) => assert!(msg.contains("is not installed"), "{msg}"),
+            _ => panic!("unexpected result {result:?}"),
+        }
     }
 }
